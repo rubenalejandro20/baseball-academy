@@ -6,10 +6,11 @@ import { createClient } from '@/lib/supabase';
 import { getStaffContext, type StaffContextResult } from '@/lib/auth/getStaffContext';
 import { AppShell, type NavItem } from '@/components/shell/AppShell';
 import { CheckingScreen, NotLinkedScreen, ForbiddenScreen } from '@/components/shell/StaffGuardScreens';
-import { LayoutDashboard, Dumbbell, CalendarClock } from 'lucide-react';
+import { LayoutDashboard, Dumbbell, CalendarClock, ListChecks } from 'lucide-react';
 
 const NAV: NavItem[] = [
   { href: '/coach', label: 'Dashboard', icon: LayoutDashboard },
+  { href: '/coach/routines', label: 'Routines', icon: ListChecks },
   { href: '/coach/services', label: 'My Services', icon: Dumbbell },
   { href: '/coach/availability', label: 'Availability', icon: CalendarClock },
 ];
@@ -24,10 +25,10 @@ type GuardState = 'checking' | 'authorized' | 'not_linked' | 'forbidden';
  * reads via getStaffContext().
  *
  * Allowed: coach, administrator, Super User. Denied: a plain physician —
- * the mirror image of admin/layout.tsx denying a plain coach. RLS (0008)
- * is the real security boundary for the underlying data tables; this
- * guard is only the corresponding UX boundary for this portal shell,
- * which today has no data of its own to protect yet.
+ * the mirror image of admin/layout.tsx denying a plain coach. RLS (0008,
+ * and 0013 for the Routines section) is the real security boundary for
+ * the underlying data tables; this guard is only the corresponding UX
+ * boundary for this portal shell.
  */
 export default function CoachLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
