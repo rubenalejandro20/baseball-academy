@@ -1464,6 +1464,124 @@ async function main() {
 
   await asAdmin(db);
 
+  // ── MILESTONE 7) Coach Routine Editor: scoped re-opening of
+  // activity_routines (full CRUD) and exercises (read-only) for the coach
+  // role (0013), on top of the 0008 lockdown. Confirms: (a) the pre-0013
+  // state really is zero access for coach on both tables (carried over
+  // from 0008, not assumed), (b) administrator/physician/Super User are
+  // completely unaffected, (c) coach gets EXACTLY administrator's
+  // org-scoped activity_routines/exercises visibility, no more, (d)
+  // coach still cannot write exercises at all — not even DELETE, which a
+  // naive "just add is_org_coach() to the existing USING clause" change
+  // would have silently allowed (a FOR ALL policy's USING clause alone
+  // governs DELETE; WITH CHECK is not consulted for it) — and (e) the
+  // full acceptance test: a coach's routine edit is immediately visible,
+  // end-to-end through get_athlete_routines(), to their own academy's
+  // athlete, and invisible to the other academy's athlete.
+  const beforeCoachRoutines0013 = await countAs(coachId, 'activity_routines');
+  record('PRE-0013: plain coach still has ZERO activity_routines access (carried over from 0008)', beforeCoachRoutines0013 === 0);
+  const beforeCoachExercises0013 = await countAs(coachId, 'exercises');
+  record('PRE-0013: plain coach still has ZERO exercises access (carried over from 0008)', beforeCoachExercises0013 === 0);
+  const beforeSuperUserRoutines0013 = await countAs(ownerId, 'activity_routines');
+
+  const m0013 = readFileSync(join(migrationsDir, '0013_coach_routine_editor_access.sql'), 'utf8');
+  await expectSucceeds(db, m0013, '0013_coach_routine_editor_access.sql applies cleanly');
+  await expectSucceeds(db, m0013, '0013_coach_routine_editor_access.sql is safely RE-RUNNABLE (applied a second time, no errors)');
+
+  // Non-regression: administrator/physician/Super User totally unaffected.
+  const adminRoutinesAfter0013 = await countAs(plainAdminId, 'activity_routines');
+  record('POST-0013: administrator\'s activity_routines access is unchanged', adminRoutinesAfter0013 === beforeAdmin['activity_routines']);
+  const physicianRoutinesAfter0013 = await countAs(physicianId, 'activity_routines');
+  record('POST-0013: physician\'s activity_routines access is unchanged', physicianRoutinesAfter0013 === beforePhysician['activity_routines']);
+  const adminExercisesAfter0013 = await countAs(plainAdminId, 'exercises');
+  record('POST-0013: administrator\'s exercises access is unchanged', adminExercisesAfter0013 === beforeAdmin['exercises']);
+  const physicianExercisesAfter0013 = await countAs(physicianId, 'exercises');
+  record('POST-0013: physician\'s exercises access is unchanged', physicianExercisesAfter0013 === beforePhysician['exercises']);
+  const superUserRoutinesAfter0013 = await countAs(ownerId, 'activity_routines');
+  record('POST-0013: Super User activity_routines visibility is unchanged (still sees across both organizations)', superUserRoutinesAfter0013 === beforeSuperUserRoutines0013);
+
+  // The actual grant: coach now matches administrator's org-scoped count
+  // exactly, on both tables.
+  const coachRoutinesAfter0013 = await countAs(coachId, 'activity_routines');
+  record(
+    'POST-0013: coach\'s activity_routines access now exactly matches administrator\'s (same org, same rows)',
+    coachRoutinesAfter0013 === adminRoutinesAfter0013 && coachRoutinesAfter0013 > 0
+  );
+  const coachExercisesAfter0013 = await countAs(coachId, 'exercises');
+  record(
+    'POST-0013: coach\'s exercises access now exactly matches administrator\'s (own org + global, read-only)',
+    coachExercisesAfter0013 === adminExercisesAfter0013 && coachExercisesAfter0013 > 0
+  );
+
+  // Coach can fully edit (insert + delete) their own org's routines — the
+  // routine editor's core write path — but still cannot cross into org B.
+  await asUser(db, coachId);
+  const coachRoutineInsert0013 = await db.query(`
+    insert into activity_routines (organization_id, activity, session_type, exercise_id, sort_order)
+    values ('${orgA}', 'hitting', 'mobility', '${exA.rows[0].id}', 5) returning id;
+  `);
+  record('POST-0013: coach can INSERT a new activity_routines row for their own org', coachRoutineInsert0013.rows.length === 1);
+
+  await expectThrows(
+    db,
+    `insert into activity_routines (organization_id, activity, session_type, exercise_id, sort_order) values ('${orgB}', 'hitting', 'mobility', '${exB.rows[0].id}', 5);`,
+    'POST-0013: coach still CANNOT insert a routine into org B (cross-org isolation holds)',
+    undefined
+  );
+
+  await expectRows(db, `select * from activity_routines where organization_id = '${orgB}';`, 0, 'POST-0013: coach still cannot see org B\'s activity_routines rows');
+
+  const coachRoutineDelete0013 = await db.query(`delete from activity_routines where id = '${coachRoutineInsert0013.rows[0].id}' returning id;`);
+  record('POST-0013: coach can DELETE their own org\'s routine row (full edit capability, not read-only)', coachRoutineDelete0013.rows.length === 1);
+
+  // Coach's exercises access is READ-ONLY — confirmed on all three write
+  // paths, not just INSERT. DELETE is the one a naive policy edit would
+  // have missed (see section comment above).
+  await expectThrows(
+    db,
+    `insert into exercises (name, category, organization_id) values ('Coach Added Exercise', 'strength', '${orgA}');`,
+    'POST-0013: coach still CANNOT insert into exercises (new policy is read-only)',
+    undefined
+  );
+  await db.exec(`update exercises set name = 'Coach Hacked Name' where id = '${exA.rows[0].id}';`); // RLS USING silently filters to 0 matching rows, not an error
+  const coachDeleteAttempt0013 = await db.query(`delete from exercises where id = '${exA.rows[0].id}' returning id;`);
+  record('POST-0013: coach\'s DELETE on an exercise affects zero rows (read-only policy grants no write path, including DELETE)', coachDeleteAttempt0013.rows.length === 0);
+  await asAdmin(db);
+  const exAAfterCoachAttempts0013 = await db.query(`select name from exercises where id = '${exA.rows[0].id}';`);
+  record(
+    "POST-0013: the exercise coach attempted to edit/delete is untouched (still named 'Academy A Drill', still exists)",
+    exAAfterCoachAttempts0013.rows[0]?.name === 'Academy A Drill'
+  );
+
+  // ── Acceptance test: a coach's edit is immediately visible, end-to-end
+  // through get_athlete_routines(), to their own academy's athlete, and
+  // invisible to the other academy's athlete. This is the actual feature
+  // requirement, proven through the real athlete-facing RPC, not just the
+  // RLS layer in isolation.
+  await asUser(db, coachId); // org A coach
+  const coachEditedRoutine0013 = await db.query(`
+    insert into activity_routines (organization_id, activity, session_type, exercise_id, sort_order, notes)
+    values ('${orgA}', 'hitting', 'injury_prevention', '${exA.rows[0].id}', 0, 'Added by coach via routine editor') returning id;
+  `);
+  record('Acceptance test setup: org A coach inserts a routine via the editor\'s write path', coachEditedRoutine0013.rows.length === 1);
+  await asAdmin(db);
+
+  const athleteASeesCoachEdit0013 = await db.query(`select * from get_athlete_routines('AAA111', array['hitting']::activity_type[], 'injury_prevention');`);
+  record(
+    'Acceptance test: academy A\'s athlete sees the routine the academy A coach just added',
+    athleteASeesCoachEdit0013.rows.length === 1 &&
+    athleteASeesCoachEdit0013.rows[0].id === coachEditedRoutine0013.rows[0].id &&
+    athleteASeesCoachEdit0013.rows[0].notes === 'Added by coach via routine editor'
+  );
+
+  const athleteBDoesNotSeeIt0013 = await db.query(`select * from get_athlete_routines('BBB111', array['hitting']::activity_type[], 'injury_prevention');`);
+  record(
+    'Acceptance test: academy B\'s athlete does NOT see academy A coach\'s edit (cross-academy access denied, end-to-end)',
+    athleteBDoesNotSeeIt0013.rows.length === 0
+  );
+
+  await asAdmin(db);
+
   await db.close();
 
   // ── 18) Emergency rollback for 0001 — fresh, isolated instance ──────────
@@ -1613,9 +1731,10 @@ async function main() {
   // ── 22) TRUE FRESH-DATABASE MIGRATION SEQUENCE — the release-blocker
   // regression guard this section exists for. Proves the ACTIVE migration
   // chain alone — 0000 -> 0001 -> 0003 -> 0004 -> 0005 -> 0006 -> 0007 ->
-  // 0008 -> 0009 -> 0010 -> 0011 -> 0012 (Milestone 5 added the last
-  // four: the booking/scheduling domain foundation) — can construct the
-  // entire schema from a completely empty database, with
+  // 0008 -> 0009 -> 0010 -> 0011 -> 0012 -> 0013 (Milestone 7 added the
+  // last one: the coach routine editor's RLS access, no new tables or
+  // functions) — can construct the entire schema from a completely empty
+  // database, with
   // NO reliance on supabase/schema.sql (historical reference only, see
   // CLAUDE.md) and NO execution of the archived one-time production
   // backfill (0002, now under supabase/migrations_archive/, which asserts
@@ -1656,6 +1775,7 @@ async function main() {
     const freshM0010 = readFileSync(join(migrationsDir, '0010_coach_profiles.sql'), 'utf8');
     const freshM0011 = readFileSync(join(migrationsDir, '0011_services_and_coach_services.sql'), 'utf8');
     const freshM0012 = readFileSync(join(migrationsDir, '0012_coach_scheduling.sql'), 'utf8');
+    const freshM0013 = readFileSync(join(migrationsDir, '0013_coach_routine_editor_access.sql'), 'utf8');
 
     await expectSucceeds(fdb, freshM0000, 'Fresh DB: 0000_baseline_schema.sql applies cleanly against a completely empty database');
     await expectSucceeds(fdb, freshM0001, 'Fresh DB: 0001_milestone1_schema.sql applies cleanly on top of 0000 alone (no schema.sql, no 0002)');
@@ -1669,6 +1789,7 @@ async function main() {
     await expectSucceeds(fdb, freshM0010, 'Fresh DB: 0010_coach_profiles.sql applies cleanly');
     await expectSucceeds(fdb, freshM0011, 'Fresh DB: 0011_services_and_coach_services.sql applies cleanly');
     await expectSucceeds(fdb, freshM0012, 'Fresh DB: 0012_coach_scheduling.sql applies cleanly');
+    await expectSucceeds(fdb, freshM0013, 'Fresh DB: 0013_coach_routine_editor_access.sql applies cleanly');
 
     // ── Post-sequence verification: critical baseline tables/types exist ──
     const freshTables = await fdb.query(`
@@ -1729,6 +1850,19 @@ async function main() {
       where conname in ('staff_profiles_org_id_unique','services_org_id_unique');
     `);
     record('Fresh DB: the two composite organization-integrity UNIQUE constraints exist (staff_profiles, services)', freshCompositeFkCheck.rows.length === 2);
+
+    const freshCoachPolicyCheck = await fdb.query(`
+      select policyname from pg_policies where tablename = 'exercises' and policyname = 'Coach read access - exercises';
+    `);
+    record('Fresh DB: Milestone 7\'s "Coach read access - exercises" policy exists', freshCoachPolicyCheck.rows.length === 1);
+
+    const freshActivityRoutinesPolicyCheck = await fdb.query(`
+      select qual from pg_policies where tablename = 'activity_routines' and policyname = 'Staff org access - activity_routines';
+    `);
+    record(
+      'Fresh DB: "Staff org access - activity_routines" policy now includes is_org_coach() (Milestone 7)',
+      freshActivityRoutinesPolicyCheck.rows[0]?.qual?.includes('is_org_coach') ?? false
+    );
 
     await fdb.close();
   }
